@@ -73,10 +73,43 @@ async def _docker_get(path: str) -> Optional[dict]:
         status_line = buf[: buf.find(b"\r\n")].decode()
         if " 200 " not in status_line:
             return None
-        return json.loads(buf[header_end + 4 :])
+        body = buf[header_end + 4:]
+        body = _strip_chunked(body)
+        return json.loads(body)
     except Exception as exc:
         LOG.debug("docker GET %s failed: %s", path, exc)
         return None
+
+
+def _strip_chunked(body: bytes) -> bytes:
+    if b"\r\n" not in body:
+        return body
+    first_line = body[:body.find(b"\r\n")]
+    try:
+        int(first_line, 16)
+    except (ValueError, UnicodeDecodeError):
+        return body
+    out = b""
+    pos = 0
+    while pos < len(body):
+        line_end = body.find(b"\r\n", pos)
+        if line_end < 0:
+            break
+        size_str = body[pos:line_end]
+        try:
+            size = int(size_str, 16)
+        except ValueError:
+            break
+        if size == 0:
+            break
+        chunk_start = line_end + 2
+        chunk_end = chunk_start + size
+        if chunk_end + 2 > len(body):
+            out += body[chunk_start:]
+            break
+        out += body[chunk_start:chunk_end]
+        pos = chunk_end + 2
+    return out
 
 
 async def _is_test_container(ref: str) -> bool:
