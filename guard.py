@@ -3,11 +3,11 @@
 Security model
 --------------
 - Read-only (GET/HEAD/OPTIONS): unrestricted.
-- Container creation (POST /containers/create): hermes-test=true label
+- Container creation (POST /containers/create): a configured label
   is auto-injected into the request body.
 - Container mutation (stop/start/rm/exec/rename/... on /containers/{id}):
-  allowed only if the container has label hermes-test=true OR its name
-  starts with a known prefix (e.g. "hermes-" for sandbox containers).
+  allowed only if the container has a configured label OR its name
+  starts with a known prefix.
 - Network connect/disconnect: the *container* referenced in the request
   body must pass the same label/prefix check.
 - Network deletion: blocked entirely (prevents accidental removal of
@@ -31,16 +31,19 @@ without needing to parse a keep-alive stream.
 import asyncio
 import json
 import logging
+import os
 import re
 from typing import Optional
 
 LOG = logging.getLogger("docker-guard")
 
-DOCKER_SOCKET = "/var/run/docker.sock"
-TEST_LABEL = "hermes-test"
-ALLOWED_PREFIXES = ("hermes-",)
-LISTEN_HOST = "0.0.0.0"
-LISTEN_PORT = 2375
+DOCKER_SOCKET = os.environ.get("DOCKER_SOCKET", "/var/run/docker.sock")
+_ALLOWED_LABELS_RAW = os.environ.get("ALLOWED_LABELS", "hermes-test")
+ALLOWED_LABELS = [l.strip() for l in _ALLOWED_LABELS_RAW.split(",") if l.strip()]
+ALLOWED_PREFIXES = tuple(p.strip() for p in os.environ.get("ALLOWED_PREFIXES", "hermes-").split(",") if p.strip())
+INJECT_LABEL = os.environ.get("INJECT_LABEL", ALLOWED_LABELS[0] if ALLOWED_LABELS else "hermes-test")
+LISTEN_HOST = os.environ.get("LISTEN_HOST", "0.0.0.0")
+LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "2375"))
 
 _CONTAINER_RE = re.compile(r"^/containers/([^/?\s]+)")
 
@@ -83,7 +86,8 @@ async def _is_test_container(ref: str) -> bool:
     info = await _docker_get(f"/containers/{ref}/json")
     if not info:
         return False
-    return info.get("Config", {}).get("Labels", {}).get(TEST_LABEL) == "true"
+    labels = info.get("Config", {}).get("Labels", {})
+    return any(labels.get(label) == "true" for label in ALLOWED_LABELS)
 
 
 async def _read_request(reader: asyncio.StreamReader):
@@ -134,6 +138,8 @@ class DockerGuard:
         server = await asyncio.start_server(self._on_client, LISTEN_HOST, LISTEN_PORT)
         addrs = ", ".join(str(s.getsockname()) for s in server.sockets)
         LOG.info("docker-guard listening on %s", addrs)
+        LOG.info("Config: labels=%s prefixes=%s inject=%s socket=%s",
+                 ALLOWED_LABELS, ALLOWED_PREFIXES, INJECT_LABEL, DOCKER_SOCKET)
         async with server:
             await server.serve_forever()
 
@@ -186,7 +192,7 @@ class DockerGuard:
                 LOG.warning("BLOCKED container op: %s %s", method, path)
                 _send_response(
                     client_w, 403,
-                    f"container '{cid}' is not a hermes-test container".encode(),
+                    f"container '{cid}' is not an allowed container".encode(),
                 )
                 return
             await self._pipe(client_r, client_w, method, raw_path, headers, body)
@@ -202,7 +208,7 @@ class DockerGuard:
                 cid = payload.get("Container", "")
                 if cid and not await _is_test_container(cid):
                     LOG.warning("BLOCKED network op on container: %s", cid)
-                    _send_response(client_w, 403, b"container is not a hermes-test container")
+                    _send_response(client_w, 403, b"container is not an allowed container")
                     return
             except (json.JSONDecodeError, ValueError):
                 pass
@@ -217,7 +223,7 @@ class DockerGuard:
             config = json.loads(body)
         except (json.JSONDecodeError, ValueError):
             return body
-        config.setdefault("Labels", {})[TEST_LABEL] = "true"
+        config.setdefault("Labels", {})[INJECT_LABEL] = "true"
         return json.dumps(config).encode()
 
     async def _pipe(
